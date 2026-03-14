@@ -30,7 +30,7 @@ def check_language_by_text(text):
 
 
 class LeVoInference(torch.nn.Module):
-    def __init__(self, ckpt_path):
+    def __init__(self, ckpt_path, use_flash_attn=True):
         super().__init__()
 
         torch.backends.cudnn.enabled = False 
@@ -43,6 +43,7 @@ class LeVoInference(torch.nn.Module):
         pt_path = os.path.join(ckpt_path, 'model.pt')
 
         self.cfg = OmegaConf.load(cfg_path)
+        self.cfg.lm.use_flash_attn_2 = use_flash_attn
         self.cfg.mode = 'inference'
         self.max_duration = self.cfg.max_dur
 

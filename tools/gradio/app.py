@@ -1,13 +1,16 @@
-import sys
+import argparse
+import importlib
+import os
 import gradio as gr
 import json
+import numpy as np
 from datetime import datetime
 import yaml
 import time
 import re
 import os.path as op
 import torch
-from levo_inference_lowmem import LeVoInference
+import wave
 
 EXAMPLE_LYRICS = """
 [intro-short]
@@ -45,9 +48,68 @@ EXAMPLE_LYRICS = """
 """.strip()
 
 APP_DIR = op.dirname(op.dirname(op.dirname(op.abspath(__file__))))
-MODEL = LeVoInference(sys.argv[1])
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
+GRADIO_SAVE_DIR = os.getenv("SONGGEN_GRADIO_SAVE_DIR", op.join(APP_DIR, "runtime", "gradio"))
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("ckpt_path")
+    parser.add_argument("--low_mem", action="store_true")
+    parser.add_argument("--not_use_flash_attn", action="store_true")
+    return parser.parse_args()
+
+
+def build_model(args):
+    module_name = "levo_inference_lowmem" if args.low_mem else "levo_inference"
+    inference_module = importlib.import_module(module_name)
+    return inference_module.LeVoInference(
+        args.ckpt_path,
+        use_flash_attn=not args.not_use_flash_attn,
+    )
+
+
+ARGS = parse_args()
+MODEL = build_model(ARGS)
 with open(op.join(APP_DIR, 'conf/vocab.yaml'), 'r', encoding='utf-8') as file:
     STRUCTS = yaml.safe_load(file)
+
+
+def save_generated_song(sample_rate, audio_data, input_config):
+    timestamp = datetime.now()
+    run_dir = op.join(GRADIO_SAVE_DIR, timestamp.strftime("%Y%m%d"))
+    os.makedirs(run_dir, exist_ok=True)
+
+    file_stem = timestamp.strftime("%H%M%S_%f")
+    audio_path = op.join(run_dir, f"{file_stem}.wav")
+    metadata_path = op.join(run_dir, f"{file_stem}.json")
+
+    audio_array = np.asarray(audio_data, dtype=np.float32)
+    if audio_array.ndim == 1:
+        audio_array = audio_array[:, None]
+    elif audio_array.ndim != 2:
+        raise ValueError("Generated audio must be a 1D or 2D numpy array.")
+    elif audio_array.shape[0] <= 2 and audio_array.shape[1] > audio_array.shape[0]:
+        audio_array = audio_array.T
+
+    audio_array = np.nan_to_num(audio_array, nan=0.0, posinf=1.0, neginf=-1.0)
+    pcm16 = (np.clip(audio_array, -1.0, 1.0) * 32767.0).astype(np.int16)
+
+    with wave.open(audio_path, "wb") as wav_file:
+        wav_file.setnchannels(pcm16.shape[1])
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(pcm16.tobytes())
+
+    metadata = {
+        **input_config,
+        "saved_audio_path": audio_path,
+        "saved_metadata_path": metadata_path,
+    }
+    with open(metadata_path, "w", encoding="utf-8") as metadata_file:
+        json.dump(metadata, metadata_file, ensure_ascii=False, indent=2)
+
+    return audio_path, metadata
 
 
 def generate_song(lyric, description=None, prompt_audio=None, genre=None, cfg_coef=None, temperature=None, top_k=None, gen_type="mixed", progress=gr.Progress(track_tqdm=True)):
@@ -115,8 +177,9 @@ def generate_song(lyric, description=None, prompt_audio=None, genre=None, cfg_co
         "inference_duration": end - start,
         "timestamp": datetime.now().isoformat(),
     }
-    
-    return (sample_rate, audio_data), json.dumps(input_config, indent=2)
+
+    audio_path, saved_config = save_generated_song(sample_rate, audio_data, input_config)
+    return audio_path, json.dumps(saved_config, ensure_ascii=False, indent=2)
 
 
 # 创建Gradio界面
@@ -205,7 +268,7 @@ lyrics
                 generate_bgm_btn = gr.Button("Generate Pure Music", variant="primary")
         
         with gr.Column():
-            output_audio = gr.Audio(label="Generated Song", type="numpy")
+            output_audio = gr.Audio(label="Generated Song", type="filepath")
             output_json = gr.JSON(label="Generated Info")
     
         # # 示例按钮
@@ -231,16 +294,20 @@ lyrics
     generate_btn.click(
         fn=generate_song,
         inputs=[lyric, description, prompt_audio, genre, cfg_coef, temperature, top_k],
-        outputs=[output_audio, output_json]
+        outputs=[output_audio, output_json],
+        api_name=False
     )
     generate_bgm_btn.click(
         fn=generate_song,
         inputs=[lyric, description, prompt_audio, genre, cfg_coef, temperature, top_k, gr.State("bgm")],
-        outputs=[output_audio, output_json]
+        outputs=[output_audio, output_json],
+        api_name=False
     )
     
 
 # 启动应用
 if __name__ == "__main__":
     torch.set_num_threads(1)
-    demo.launch(server_name="0.0.0.0", server_port=8081)
+    server_name = os.getenv("GRADIO_SERVER_NAME", "0.0.0.0")
+    server_port = int(os.getenv("GRADIO_SERVER_PORT", "8081"))
+    demo.launch(server_name=server_name, server_port=server_port)

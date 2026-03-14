@@ -1,0 +1,1 @@
+.\generate.ps1 "songgeneration_v2_large" "sample/lyrics.jsonl" "sample/output" "--not_use_flash_attn"
